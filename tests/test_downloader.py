@@ -17,6 +17,7 @@ spec = importlib.util.spec_from_file_location('vhmml_downloader', SCRIPT)
 d = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = d
 spec.loader.exec_module(d)
+EXAMPLES = '\n'.join(f'https://w3id.org/vhmml/readingRoom/view/{ident}' for ident in (501579, 501578, 504977))
 
 
 def jpeg(color):
@@ -62,7 +63,7 @@ class DownloaderTests(unittest.TestCase):
     def test_inputs_and_record_resolution(self):
         self.assertEqual(d.normalize_input('http://w3id.org/vhmml/readingRoom/view/501579'),
                          ('record', d.BASE + '/readingRoom/view/501579'))
-        self.assertEqual(len(d.parse_inputs(d.EXAMPLES)), 3)
+        self.assertEqual(len(d.parse_inputs(EXAMPLES)), 3)
         for bad in ['125659', 'https://evil.example/readingRoom/view/1', 'https://w3id.org/readingRoom/view/1']:
             with self.assertRaises(d.DownloadError):
                 d.normalize_input(bad)
@@ -224,6 +225,79 @@ class DownloaderTests(unittest.TestCase):
                 self.assertEqual(pdf.page_count, 1)
                 image = pdf.extract_image(pdf[0].get_images()[0][0])
                 self.assertEqual((image['width'], image['height']), (120, 180))
+
+    def test_invalid_url_does_not_disclose_clipboard_data(self):
+        for bad in ['https://www.vhmml.org:invalid/readingRoom/view/1', 'https://[invalid', 'secret=private']:
+            with self.assertRaisesRegex(d.DownloadError, 'Link 2') as exc:
+                d.parse_inputs([EXAMPLES.splitlines()[0], bad])
+            self.assertNotIn(bad, str(exc.exception))
+
+    def test_canonical_duplicates_preserve_order(self):
+        first, second, _ = EXAMPLES.splitlines()
+        urls = d.parse_inputs([first, second, d.BASE + '/readingRoom/view/501579?x=1'])
+        self.assertEqual(urls, [d.normalize_input(first), d.normalize_input(second)])
+
+    def test_malformed_manifest_stops_cleanly(self):
+        for manifest in [{'items': [None]}, {'sequences': {}}, {'items': [{'items': [None]}]},
+                         {'sequences': [{'canvases': [{'images': None}]}]}]:
+            with self.assertRaises(d.DownloadError):
+                d.manifest_pages(manifest)
+
+    def test_reuse_verified_pdf_and_rebuild_changed_files(self):
+        value = manifest_v2()
+        pages = d.manifest_pages(value)
+        manuscript = d.Manuscript('source', 'https://www.vhmml.org/image/manifest/99', 'Test', value, pages)
+        session = FakeSession({page.url: (200, jpeg(color), 'image/jpeg')
+                               for page, color in zip(pages, ['blue', 'green'])})
+        with tempfile.TemporaryDirectory() as directory, patch.object(d, 'make_pdf', wraps=d.make_pdf) as build:
+            def download():
+                return d.download_manuscript(session, manuscript, Path(directory), self.cancel, lambda _: None, delay=0)
+            pdf = download() / 'Test.pdf'
+            download()
+            self.assertEqual(build.call_count, 1)
+            pdf.write_bytes(b'broken')
+            download()
+            self.assertEqual(build.call_count, 2)
+            self.assertEqual(len(session.calls), 2)
+            pages[0].url, pages[1].url = pages[1].url, pages[0].url
+            download()
+            self.assertEqual(build.call_count, 3)
+            with d.fitz.open(pdf) as document:
+                r, g, b = document[0].get_pixmap().pixel(20, 20)
+                self.assertGreater(g, b)
+
+    def test_resume_damaged_state_and_images_only(self):
+        value = manifest_v2()
+        pages = d.manifest_pages(value)
+        manuscript = d.Manuscript('source', d.BASE + '/image/manifest/99', 'Test', value, pages)
+        session = FakeSession({page.url: (200, jpeg('red'), 'image/jpeg') for page in pages})
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            folder = output / manuscript.folder_name
+            folder.mkdir()
+            for extra in [{}, {'pages': {'000001': {'file': 123}}}, {'pages': None}]:
+                (folder / 'download-state.json').write_text(json.dumps({'manifest': manuscript.url, **extra}))
+                d.download_manuscript(session, manuscript, output, self.cancel, lambda _: None, images_only=True, delay=0)
+                self.assertFalse((folder / 'Test.pdf').exists())
+            self.assertEqual(len(session.calls), 6)
+            d.download_manuscript(session, manuscript, output, self.cancel, lambda _: None, delay=0)
+            self.assertEqual(len(session.calls), 6)
+            self.assertTrue((folder / 'Test.pdf').exists())
+
+    def test_cancel_then_resume_mid_batch(self):
+        value = manifest_v2()
+        pages = d.manifest_pages(value)
+        manuscript = d.Manuscript('source', d.BASE + '/image/manifest/99', 'Test', value, pages)
+        session = FakeSession({page.url: (200, jpeg('red'), 'image/jpeg') for page in pages})
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            with self.assertRaises(d.Cancelled):
+                d.download_manuscript(session, manuscript, output, self.cancel, lambda _: None,
+                                      progress=lambda *_: self.cancel.set(), delay=0)
+            self.assertEqual(session.calls, [pages[0].url])
+            self.cancel.clear()
+            d.download_manuscript(session, manuscript, output, self.cancel, lambda _: None, delay=0)
+            self.assertEqual(session.calls, [p.url for p in pages])
 
     def test_safe_windows_names(self):
         self.assertEqual(d.safe_name('CON'), '_CON')

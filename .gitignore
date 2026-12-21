@@ -1,5 +1,6 @@
 # Local environments and Python build/cache files
 .venv/
+.venv-old/
 venv/
 __pycache__/
 *.py[cod]

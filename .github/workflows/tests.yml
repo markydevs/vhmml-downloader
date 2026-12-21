@@ -27,3 +27,6 @@ jobs:
         run: python -m unittest discover -s tests -p "test_*.py" -v
       - name: Check command-line help
         run: python vhmml_downloader.py --help
+      - name: Test desktop flow with simulated downloads
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python tests/gui_smoke.py

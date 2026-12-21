@@ -7,7 +7,6 @@ import sys
 import tempfile
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
-from tkinter.scrolledtext import ScrolledText
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('test_downloader', Path(__file__).with_name('test_downloader.py'))
@@ -71,36 +70,58 @@ def make_root():
             tries[0] += 1
             widgets = list(children(root))
             buttons = {str(w.cget('text')): w for w in widgets if isinstance(w, ttk.Button)}
+            links = next(w for w in widgets if isinstance(w, tk.Text) and int(w.cget('height')) == 3)
+            table = next(w for w in widgets if isinstance(w, ttk.Treeview))
+            can_download = not buttons['Download'].instate(['disabled'])
+            idle = not buttons['Preview'].instate(['disabled'])
             if phase[0] == 0:
+                root.geometry('630x475')
+                buttons['Sign in'].invoke()
                 root.update_idletasks()
-                root_bottom = root.winfo_rooty() + root.winfo_height()
                 for widget in widgets:
-                    if widget.winfo_ismapped() and widget.winfo_rooty() + widget.winfo_height() > root_bottom + 2:
-                        errors.append('Widget extends below the window: ' + str(widget))
-                buttons['1. Sign in (normal browser)'].invoke()
+                    if widget.winfo_ismapped():
+                        for axis in ('x', 'y'):
+                            pos = 'winfo_root' + axis
+                            size = 'winfo_width' if axis == 'x' else 'winfo_height'
+                            edge = getattr(widget, pos)() + getattr(widget, size)()
+                            limit = getattr(root, pos)() + getattr(root, size)()
+                            assert edge <= limit + 2, f'{widget} overflows on {axis}'
+                buttons['Open Reading Room'].invoke()
                 buttons['Import login'].invoke()
                 phase[0] = 1
-            elif phase[0] == 1 and not buttons['3. Preview manuscripts'].instate(['disabled']):
-                links = next(w for w in widgets if isinstance(w, ScrolledText) and int(w.cget('height')) == 5)
-                assert not links.get('1.0', 'end').strip()  # Login happened before any links were entered.
-                links.insert('1.0', url + '\nhttps://www.vhmml.org/image/manifest/100')
-                buttons['3. Preview manuscripts'].invoke()
+            elif phase[0] == 1 and idle:
+                assert not links.get('1.0', 'end').strip()
+                with patch.object(root, 'clipboard_get', return_value='private-fake-session'):
+                    buttons['Paste & preview'].invoke()
+                assert not links.get('1.0', 'end').strip()
+                with patch.object(root, 'clipboard_get', return_value=url + '\n' + d.BASE + '/image/manifest/100'):
+                    buttons['Paste & preview'].invoke()
                 phase[0] = 2
-            elif phase[0] == 2 and not buttons['4. Download all previewed manuscripts'].instate(['disabled']):
-                buttons['4. Download all previewed manuscripts'].invoke()
+            elif phase[0] == 2 and can_download:
+                assert len(table.get_children()) == 2
+                buttons['Download'].invoke()
                 phase[0] = 3
-            elif phase[0] == 3 and len(messages) == 1 and not buttons['3. Preview manuscripts'].instate(['disabled']):
-                links = next(w for w in widgets if isinstance(w, ScrolledText) and int(w.cget('height')) == 5)
+            elif phase[0] == 3 and idle:
+                assert [table.set(row, 'state') for row in table.get_children()] == ['Saved', 'Saved']
                 links.delete('1.0', 'end')
-                links.insert('1.0', 'https://www.vhmml.org/image/manifest/101')
-                buttons['3. Preview manuscripts'].invoke()
+                links.insert('1.0', d.BASE + '/image/manifest/101')
                 phase[0] = 4
-            elif phase[0] == 4 and not buttons['4. Download all previewed manuscripts'].instate(['disabled']):
-                buttons['4. Download all previewed manuscripts'].invoke()
+            elif phase[0] == 4:
+                assert not can_download and not table.get_children()
+                buttons['Preview'].invoke()
                 phase[0] = 5
-            elif phase[0] == 5 and len(messages) == 2:
-                buttons['Copy diagnostics'].invoke()
-                copied.append(root.clipboard_get())
+            elif phase[0] == 5 and can_download:
+                buttons['Download'].invoke()
+                phase[0] = 6
+            elif phase[0] == 6 and idle:
+                assert table.set('0', 'state') == 'Saved'
+                buttons['Details'].invoke()
+                phase[0] = 7
+            elif phase[0] == 7:
+                with patch.object(root, 'clipboard_clear'), patch.object(root, 'clipboard_append', copied.append):
+                    buttons['Copy diagnostics'].invoke()
+                buttons['Clear'].invoke()
+                assert not links.get('1.0', 'end').strip() and not table.get_children()
                 root.destroy()
                 return
             if tries[0] > 150:
@@ -124,7 +145,7 @@ with tempfile.TemporaryDirectory() as directory:
          patch.object(d.webbrowser, 'open', lambda url, **kw: opened.append(url) or True):
         d.run_gui([], Path(directory))
     assert not errors, errors
-    assert len(messages) == 2 and 'Saved 2 manuscript(s)' in messages[0][1] and 'Saved 1 manuscript(s)' in messages[1][1], messages
+    assert not messages, messages
     assert opened == [d.BASE + '/readingRoom/'], opened
     assert len(created) == 1, created  # Same session for login check, preview, download, and the next batch.
     assert session.calls.count(d.BASE + '/readingRoom/') == 1, session.calls
